@@ -1,137 +1,72 @@
-#!/usr/bin/env python3
-"""Find niche businesses in a city that have no website but do have contact details.
+"""Tests for find_leads.py. Run: python -m unittest test_find_leads.py"""
 
-Usage: python find_leads.py <niche> <city>
-Output: JSON array of {name, niche, city, address, phone, email, social, hours}.
-"""
-
+import importlib.util
+import io
 import json
+import os
 import sys
-import urllib.parse
-import urllib.request
+import unittest
+from contextlib import redirect_stdout
+from unittest.mock import patch
 
-API_URL = "https://overpass-api.de/api/interpreter"
-WEBSITE_TAGS = ("website", "contact:website")
-PHONE_TAGS = ("phone", "contact:phone", "telephone")
-EMAIL_TAGS = ("email", "contact:email")
-SOCIAL_TAGS = (
-    "contact:facebook", "facebook",
-    "contact:instagram", "instagram",
-    "contact:twitter", "twitter",
-    "contact:linkedin", "linkedin",
-    "contact:youtube", "youtube",
-)
+SCRIPT = os.path.join(os.path.dirname(__file__), "find_leads.py")
+spec = importlib.util.spec_from_file_location("find_leads", SCRIPT)
+find_leads = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(find_leads)
 
 
-def _escape(value):
-    """Escape quotes and backslashes for an Overpass regex literal."""
-    return str(value).replace("\\", "\\\\").replace('"', '\\"')
+class FindLeadsTests(unittest.TestCase):
+    def test_build_query_includes_niche_and_city(self):
+        query = find_leads.build_query("dentist", "Austin, TX")
+        self.assertIn("[out:json]", query)
+        self.assertIn("dentist", query.lower())
+        self.assertIn("Austin, TX", query)
 
+    def test_skips_listing_with_website_tag(self):
+        element = {"tags": {"name": "Smile Dental", "phone": "+1 512 555 0100",
+                            "website": "https://smile.example"}}
+        self.assertEqual(find_leads.parse_elements([element], "dentist", "Austin, TX"), [])
 
-def build_query(niche, city):
-    """Build an Overpass query for a niche near a city (city kept in a comment)."""
-    term = _escape(niche)
-    area = _escape(city.split(",")[0].strip())
-    return (
-        "[out:json][timeout:60];\n"
-        f"// city: {_escape(city)}\n"
-        f'area["name"~"^{area}$",i]->.area;\n'
-        "(\n"
-        f'  nwr["name"~"{term}",i](area.area);\n'
-        f'  nwr["amenity"~"{term}",i](area.area);'
-        f' nwr["shop"~"{term}",i](area.area);\n'
-        f'  nwr["healthcare"~"{term}",i](area.area);'
-        f' nwr["office"~"{term}",i](area.area);\n'
-        ");\n"
-        "out tags center;"
-    )
+    def test_skips_listing_without_contact_method(self):
+        element = {"tags": {"name": "No Contact Dental"}}
+        self.assertEqual(find_leads.parse_elements([element], "dentist", "Austin, TX"), [])
 
+    def test_keeps_contactable_listing_with_all_fields(self):
+        element = {
+            "tags": {
+                "name": "Smile Dental",
+                "phone": "+1 512 555 0100",
+                "email": "hello@smile.example",
+                "contact:instagram": "@smiledental",
+                "addr:housenumber": "12",
+                "addr:street": "Main St",
+                "addr:city": "Austin",
+                "addr:postcode": "78701",
+                "opening_hours": "Mo-Fr 09:00-17:00",
+            }
+        }
+        leads = find_leads.parse_elements([element], "dentist", "Austin, TX")
+        self.assertEqual(len(leads), 1)
+        self.assertEqual(list(leads[0]), ["name", "niche", "city", "address",
+                                          "phone", "email", "social", "hours"])
+        self.assertEqual(leads[0]["address"], "12 Main St, Austin, 78701")
+        self.assertIn("instagram", leads[0]["social"])
+        self.assertEqual(leads[0]["hours"], "Mo-Fr 09:00-17:00")
 
-def fetch(query, opener=None, timeout=60):
-    """POST the query to Overpass and return the decoded JSON payload."""
-    if opener is None:
-        opener = urllib.request.urlopen
-    data = urllib.parse.urlencode({"data": query}).encode("utf-8")
-    response = opener(API_URL, data=data, timeout=timeout)
-    try:
-        return json.loads(response.read().decode("utf-8"))
-    finally:
-        close = getattr(response, "close", None)
-        if close is not None:
-            close()
-
-
-def _first(tags, keys):
-    for key in keys:
-        value = tags.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return ""
-
-
-def _address(tags, element):
-    line = " ".join(part for part in (
-        _first(tags, ("addr:housenumber",)), _first(tags, ("addr:street",))
-    ) if part)
-    locality = ", ".join(part for part in (
-        _first(tags, ("addr:city",)), _first(tags, ("addr:postcode",))
-    ) if part)
-    address = ", ".join(part for part in (line, locality) if part)
-    if address:
-        return address
-    center = element.get("center") or {}
-    lat = center.get("lat", element.get("lat"))
-    lon = center.get("lon", element.get("lon"))
-    if lat is not None and lon is not None:
-        return f"{lat}, {lon}"
-    return ""
-
-
-def parse_elements(elements, niche, city):
-    """Keep only entries with contact details and no website tag."""
-    leads = []
-    for element in elements or []:
-        tags = element.get("tags") or {}
-        if any(tags.get(key) for key in WEBSITE_TAGS):
-            continue
-        phone = _first(tags, PHONE_TAGS)
-        email = _first(tags, EMAIL_TAGS)
-        social = "; ".join(
-            f"{key.split(':')[-1]}: {tags[key]}"
-            for key in SOCIAL_TAGS
-            if isinstance(tags.get(key), str) and tags[key].strip()
-        )
-        if not (phone or email or social):
-            continue
-        leads.append({
-            "name": _first(tags, ("name",)),
-            "niche": niche,
-            "city": city,
-            "address": _address(tags, element),
-            "phone": phone,
-            "email": email,
-            "social": social,
-            "hours": _first(tags, ("opening_hours",)),
-        })
-    return leads
-
-
-def main(argv=None):
-    args = list(sys.argv[1:] if argv is None else argv)
-    if len(args) != 2:
-        print("Usage: find_leads.py <niche> <city>", file=sys.stderr)
-        return 2
-    niche, city = args
-    try:
-        payload = fetch(build_query(niche, city))
-    except (OSError, ValueError) as exc:
-        print(f"Overpass request failed: {exc}", file=sys.stderr)
-        return 1
-    leads = parse_elements(payload.get("elements", []), niche, city)
-    json.dump(leads, sys.stdout, indent=2, ensure_ascii=False)
-    sys.stdout.write("\n")
-    return 0
+    def test_main_prints_json_from_overpass_response(self):
+        payload = {"elements": [{"tags": {"name": "Oak Plumbing", "phone": "+44 20 5555 0100"}}]}
+        fake_response = io.BytesIO(json.dumps(payload).encode("utf-8"))
+        stdout = io.StringIO()
+        with patch.object(find_leads.urllib.request, "urlopen", return_value=fake_response), \
+             patch.object(sys, "argv", ["find_leads.py", "plumber", "London"]), \
+             redirect_stdout(stdout):
+            code = find_leads.main()
+        self.assertEqual(code, 0)
+        leads = json.loads(stdout.getvalue())
+        self.assertEqual(leads[0]["name"], "Oak Plumbing")
+        self.assertEqual(leads[0]["niche"], "plumber")
+        self.assertEqual(leads[0]["city"], "London")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    unittest.main()
